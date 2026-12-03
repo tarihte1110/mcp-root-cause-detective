@@ -719,6 +719,182 @@ def query_timeline_slice(
     }
 
 
+def _compute_percentile(values: List[float], pct: float) -> Optional[float]:
+    """Sıralanmış veya sırasız sayı listesinin belirtilen yüzdelik (ör. 50, 95) değerini döner."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return round(ordered[0], 2)
+    rank = (len(ordered) - 1) * (pct / 100.0)
+    low = int(math.floor(rank))
+    high = int(math.ceil(rank))
+    if low == high:
+        return round(ordered[low], 2)
+    interpolated = ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
+    return round(interpolated, 2)
+
+
+def compare_log_entries(
+    baseline_entries: List[LogEntry],
+    incident_entries: List[LogEntry],
+    window_seconds: int = 5,
+    max_items_per_category: int = 15,
+) -> Dict[str, Any]:
+    """Sağlıklı (baseline) ve sorunlu (incident) log setlerini karşılaştırarak fark raporu üretir.
+
+    İki dönemi aynı `DrainTemplateMiner` örneğinden geçirir; böylece dinamik değişkenleri
+    farklılaşan aynı hata tipleri tek bir şablon altında birebir eşleştirilir.
+
+    Returns:
+        Yeni ortaya çıkan hatalar (`new_error_templates`), artış gösteren regresyonlar
+        (`regression_spikes`), kaybolan hatalar (`resolved_error_templates`), kaynak bazlı
+        `p50/p95` gecikme sıçramaları ve olay dönemi kök neden hipotezlerini içeren sözlük.
+    """
+    miner = DrainTemplateMiner(similarity_threshold=0.55)
+    bucket: Dict[str, Dict[str, Any]] = {}
+
+    def _ingest(entries_list: List[LogEntry], is_incident: bool) -> int:
+        error_count = 0
+        for entry in entries_list:
+            if entry.level not in ERROR_LEVELS:
+                continue
+            error_count += 1
+            mined = miner.add_message(entry.message)
+            sig = mined.cluster_id
+
+            if sig not in bucket:
+                bucket[sig] = {
+                    "signature": sig,
+                    "template": mined.template[:300],
+                    "level": entry.level,
+                    "sources": [],
+                    "baseline_count": 0,
+                    "incident_count": 0,
+                    "sample_message": entry.message[:300],
+                    "first_seen_in_incident": None,
+                }
+
+            rec = bucket[sig]
+            rec["template"] = mined.template[:300]
+            if entry.source not in rec["sources"]:
+                rec["sources"].append(entry.source)
+
+            if is_incident:
+                rec["incident_count"] += 1
+                rec["sample_message"] = entry.message[:300]
+                if entry.timestamp is not None:
+                    ts_iso = normalize_to_utc(entry.timestamp).isoformat()
+                    if (
+                        rec["first_seen_in_incident"] is None
+                        or ts_iso < rec["first_seen_in_incident"]
+                    ):
+                        rec["first_seen_in_incident"] = ts_iso
+            else:
+                rec["baseline_count"] += 1
+        return error_count
+
+    baseline_errors = _ingest(baseline_entries, is_incident=False)
+    incident_errors = _ingest(incident_entries, is_incident=True)
+
+    # Hata oranlarını (%) ve çarpanı hesapla
+    base_total = len(baseline_entries)
+    inc_total = len(incident_entries)
+    base_rate = round((baseline_errors / base_total) * 100.0, 2) if base_total else 0.0
+    inc_rate = round((incident_errors / inc_total) * 100.0, 2) if inc_total else 0.0
+    rate_multiplier: Optional[float] = None
+    if base_rate > 0:
+        rate_multiplier = round(inc_rate / base_rate, 2)
+
+    new_errors: List[Dict[str, Any]] = []
+    regressions: List[Dict[str, Any]] = []
+    resolved: List[Dict[str, Any]] = []
+
+    for rec in bucket.values():
+        b_cnt = rec["baseline_count"]
+        i_cnt = rec["incident_count"]
+        delta = i_cnt - b_cnt
+        item = {
+            "signature": rec["signature"],
+            "template": rec["template"],
+            "level": rec["level"],
+            "sources": rec["sources"],
+            "baseline_count": b_cnt,
+            "incident_count": i_cnt,
+            "delta_count": delta,
+            "growth_ratio": round(i_cnt / b_cnt, 2) if b_cnt > 0 else None,
+            "sample_message": rec["sample_message"],
+            "first_seen_in_incident": rec["first_seen_in_incident"],
+        }
+
+        if b_cnt == 0 and i_cnt > 0:
+            new_errors.append(item)
+        elif b_cnt > 0 and i_cnt == 0:
+            resolved.append(item)
+        elif b_cnt > 0 and i_cnt > b_cnt and (i_cnt / b_cnt) >= 1.5:
+            regressions.append(item)
+
+    new_errors.sort(key=lambda x: -x["incident_count"])
+    regressions.sort(key=lambda x: (-(x["growth_ratio"] or 0.0), -x["delta_count"]))
+    resolved.sort(key=lambda x: -x["baseline_count"])
+
+    # Kaynak bazlı p50 / p95 gecikme karşılaştırması
+    base_latencies: Dict[str, List[float]] = defaultdict(list)
+    inc_latencies: Dict[str, List[float]] = defaultdict(list)
+    for e in baseline_entries:
+        if e.latency_ms is not None:
+            base_latencies[e.source].append(e.latency_ms)
+    for e in incident_entries:
+        if e.latency_ms is not None:
+            inc_latencies[e.source].append(e.latency_ms)
+
+    latency_regressions: List[Dict[str, Any]] = []
+    for src in sorted(set(base_latencies) & set(inc_latencies)):
+        b_vals = base_latencies[src]
+        i_vals = inc_latencies[src]
+        b_p50 = _compute_percentile(b_vals, 50)
+        i_p50 = _compute_percentile(i_vals, 50)
+        b_p95 = _compute_percentile(b_vals, 95)
+        i_p95 = _compute_percentile(i_vals, 95)
+        if b_p95 is None or i_p95 is None:
+            continue
+        ratio = round(i_p95 / b_p95, 2) if b_p95 > 0 else None
+        # En az %20 p95 artışı gösteren kaynakları regresyon olarak raporla
+        if ratio is not None and ratio >= 1.2:
+            latency_regressions.append(
+                {
+                    "source": src,
+                    "baseline_samples": len(b_vals),
+                    "incident_samples": len(i_vals),
+                    "baseline_p50_ms": b_p50,
+                    "incident_p50_ms": i_p50,
+                    "baseline_p95_ms": b_p95,
+                    "incident_p95_ms": i_p95,
+                    "p95_delta_ms": round(i_p95 - b_p95, 2),
+                    "p95_ratio": ratio,
+                }
+            )
+    latency_regressions.sort(key=lambda x: -(x["p95_ratio"] or 0.0))
+
+    # Olay döneminin kendi kök neden hipotezlerini de özet olarak ekle
+    incident_analysis = analyze_entries(incident_entries, window_seconds=window_seconds)
+
+    return {
+        "baseline_total_lines": base_total,
+        "incident_total_lines": inc_total,
+        "baseline_error_count": baseline_errors,
+        "incident_error_count": incident_errors,
+        "baseline_error_rate_pct": base_rate,
+        "incident_error_rate_pct": inc_rate,
+        "error_rate_multiplier": rate_multiplier,
+        "new_error_templates": new_errors[:max_items_per_category],
+        "regression_spikes": regressions[:max_items_per_category],
+        "resolved_error_templates": resolved[:max_items_per_category],
+        "latency_regressions": latency_regressions,
+        "incident_root_cause_hypotheses": incident_analysis.get("root_cause_hypotheses", [])[:5],
+    }
+
+
 def extract_stacktrace_insights(raw_log_text: str) -> List[Dict[str, Any]]:
     """Zaman damgasız ham terminal/stack trace metninden istisna ve çağrı çerçevelerini ayıklar."""
     insights: List[Dict[str, Any]] = []

@@ -46,6 +46,7 @@ except ImportError:  # pragma: no cover - mcp 1.x geriye dönük uyumluluk
 from .correlator import (
     analyze_entries,
     analyze_raw_stacktrace,
+    compare_log_entries,
     query_cluster_details,
     query_timeline_slice,
     query_trace_flow,
@@ -56,6 +57,7 @@ from .models import (
     ClusterOccurrenceModel,
     GitCommitModel,
     GitCorrelationReport,
+    LogDiffReport,
     TimelineSliceEntryModel,
     TimelineSliceReport,
     TraceFlowReport,
@@ -69,6 +71,8 @@ from .session_store import AnalysisSessionStore
 FAST_TAIL_SIZE_THRESHOLD_BYTES = 5 * 1024 * 1024
 TAIL_CHUNK_SIZE_BYTES = 64 * 1024
 SUBPROCESS_TIMEOUT_SECONDS = 15
+# Paralel dosya ve alt süreç okuma sırasında sistem kaynaklarını korumak için eşzamanlılık sınırı
+MAX_CONCURRENT_IO = 8
 
 # Tüm araçlarımız salt-okunur ve deterministik teşhis araçlarıdır
 READ_ONLY_ANNOTATIONS = ToolAnnotations(
@@ -117,7 +121,8 @@ mcp = MCPServer(
         "Sen kıdemli bir Sistem ve Hata Ayıklama Mühendisisin. "
         "İlk adımda `analyze_*` araçlarından gelen `root_cause_hypotheses`, `trace_correlations`, "
         "`error_spikes`, `mermaid_sequence_diagram` ve `unique_error_clusters[].template` "
-        "alanlarını kullan. Detaya inmen gerektiğinde `analysis_id` ile `inspect_error_cluster`, "
+        "alanlarını kullan. Sağlıklı dönemle karşılaştırma istendiğinde `compare_log_windows` "
+        "aracını çalıştır. Detaya inmen gerektiğinde `analysis_id` ile `inspect_error_cluster`, "
         "`trace_request_flow`, `get_timeline_slice` ve `correlate_with_git_changes` araçlarını "
         "çağır. Sonuçları programcıya şu yapıda sun: "
         "1) Kök Neden Özeti (Tek cümlede asıl suçlu ve güven skoru), "
@@ -306,37 +311,46 @@ def _finalize_analysis_report(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=True)
-async def analyze_log_files(
+async def _read_single_log_file(
+    path: Path,
+    tail_lines: int,
+    semaphore: asyncio.Semaphore,
+) -> Tuple[List[LogEntry], Optional[str]]:
+    """Tek bir log dosyasını semafor koruması altında iş parçacığında okuyup ayrıştırır."""
+    async with semaphore:
+        try:
+            lines, start_line = await asyncio.to_thread(read_tail_lines, path, tail_lines)
+            entries = parse_log_lines(lines, source=path.name, start_line_number=start_line)
+            return entries, None
+        except OSError as exc:
+            return [], f"{path}: {exc}"
+
+
+async def _collect_log_entries_parallel(
     file_paths: List[str],
-    window_seconds: int = 5,
-    tail_lines: int = 1000,
+    tail_lines: int,
     ctx: Optional[Context] = None,
-) -> AnalysisReport:
-    """Birden fazla log dosyasını (.log, .txt, .jsonl, .gz) okur ve kök neden korelasyonu yapar.
-
-    Glob desenlerini (ör. `./logs/*.log`) destekler, dönen `analysis_id` ile sonraki
-    drill-down araçlarına (`inspect_error_cluster`, `trace_request_flow`) bağlanabilir.
-    """
-    safe_window = max(0, window_seconds)
-    safe_tail = max(1, tail_lines)
-
+) -> Tuple[List[LogEntry], List[str], List[str]]:
+    """Verilen dosya listesini `asyncio.gather` ile paralel okuyup uyarılarla birlikte döndürür."""
     resolved_files, missing_files, rejected_files = resolve_log_paths(file_paths)
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_IO)
+
+    await _report_progress(
+        ctx,
+        1,
+        2,
+        f"{len(resolved_files)} dosya paralel okunuyor",
+    )
+
+    tasks = [_read_single_log_file(path, tail_lines, semaphore) for path in resolved_files]
+    results = await asyncio.gather(*tasks) if tasks else []
+
     all_entries: List[LogEntry] = []
     read_errors: List[str] = []
-
-    total_files = max(1, len(resolved_files))
-    for idx, path in enumerate(resolved_files, start=1):
-        await _report_progress(ctx, idx, total_files + 1, f"Okunuyor: {path.name}")
-        try:
-            lines, start_line = read_tail_lines(path, max_lines=safe_tail)
-            all_entries.extend(
-                parse_log_lines(lines, source=path.name, start_line_number=start_line)
-            )
-        except OSError as exc:
-            read_errors.append(f"{path}: {exc}")
-
-    await _report_progress(ctx, total_files + 1, total_files + 1, "Korelasyon çalıştırılıyor")
+    for entries, err in results:
+        all_entries.extend(entries)
+        if err:
+            read_errors.append(err)
 
     warnings: List[str] = []
     if rejected_files:
@@ -348,12 +362,162 @@ async def analyze_log_files(
     if read_errors:
         warnings.append(f"Okuma hatası oluşan dosyalar: {read_errors}")
 
+    return all_entries, [p.name for p in resolved_files], warnings
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=True)
+async def analyze_log_files(
+    file_paths: List[str],
+    window_seconds: int = 5,
+    tail_lines: int = 1000,
+    ctx: Optional[Context] = None,
+) -> AnalysisReport:
+    """Birden fazla log dosyasını (.log, .txt, .jsonl, .gz) paralel okur ve korelasyon yapar.
+
+    Glob desenlerini (ör. `./logs/*.log`) destekler, dönen `analysis_id` ile sonraki
+    drill-down araçlarına (`inspect_error_cluster`, `trace_request_flow`) bağlanabilir.
+    """
+    safe_window = max(0, window_seconds)
+    safe_tail = max(1, tail_lines)
+
+    all_entries, sources, warnings = await _collect_log_entries_parallel(
+        file_paths=file_paths,
+        tail_lines=safe_tail,
+        ctx=ctx,
+    )
+    await _report_progress(ctx, 2, 2, "Korelasyon çalıştırılıyor")
+
     return _finalize_analysis_report(
         entries=all_entries,
-        sources=[p.name for p in resolved_files],
+        sources=sources,
         window_seconds=safe_window,
         warnings=warnings,
     )
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=True)
+async def compare_log_windows(
+    baseline_paths: List[str],
+    incident_paths: Optional[List[str]] = None,
+    split_timestamp: Optional[str] = None,
+    tail_lines: int = 2000,
+    window_seconds: int = 5,
+    ctx: Optional[Context] = None,
+) -> LogDiffReport:
+    """Sağlıklı (baseline) ve sorunlu (incident) dönem loglarını karşılaştırarak fark analizi yapar.
+
+    İki kullanım modu destekler:
+    1) Ayrı dosya/glob listeleri: `baseline_paths` (dün) vs `incident_paths` (bugün).
+    2) Tek dosya/set üzerinde zaman kesmesi: `incident_paths` boş bırakılıp `split_timestamp`
+       (ör. '2026-12-03T03:00:00Z') verilirse öncesi baseline, sonrası incident sayılır.
+    """
+    safe_tail = max(1, tail_lines)
+    safe_window = max(0, window_seconds)
+
+    if incident_paths is None and not split_timestamp:
+        return LogDiffReport(
+            error=(
+                "Karşılaştırma için ya `incident_paths` listesi ya da tek seti ikiye bölecek "
+                "`split_timestamp` (ör. '2026-12-03T03:00:00Z') parametresi verilmelidir."
+            )
+        )
+
+    split_dt: Optional[datetime] = None
+    if split_timestamp:
+        try:
+            split_dt = normalize_to_utc(date_parser.parse(split_timestamp))
+        except (ValueError, TypeError) as exc:
+            return LogDiffReport(
+                error=f"Geçersiz `split_timestamp` değeri '{split_timestamp}': {exc}"
+            )
+
+    warnings: List[str] = []
+    if incident_paths is not None:
+        # Her iki dönemin dosyalarını aynı anda paralel topla
+        (base_entries, base_sources, base_warn), (inc_entries, inc_sources, inc_warn) = (
+            await asyncio.gather(
+                _collect_log_entries_parallel(baseline_paths, safe_tail, ctx=ctx),
+                _collect_log_entries_parallel(incident_paths, safe_tail, ctx=None),
+            )
+        )
+        warnings.extend(base_warn)
+        warnings.extend(inc_warn)
+    else:
+        assert split_dt is not None
+        combined_entries, sources, base_warn = await _collect_log_entries_parallel(
+            baseline_paths, safe_tail, ctx=ctx
+        )
+        warnings.extend(base_warn)
+        base_sources = list(sources)
+        inc_sources = list(sources)
+        base_entries = [
+            e
+            for e in combined_entries
+            if e.timestamp is not None and normalize_to_utc(e.timestamp) < split_dt
+        ]
+        inc_entries = [
+            e
+            for e in combined_entries
+            if e.timestamp is not None and normalize_to_utc(e.timestamp) >= split_dt
+        ]
+
+    if _REDACT_SECRETS:
+        redact_entries(base_entries)
+        redact_entries(inc_entries)
+
+    diff_dict = compare_log_entries(
+        baseline_entries=base_entries,
+        incident_entries=inc_entries,
+        window_seconds=safe_window,
+    )
+    diff_dict["baseline_sources"] = base_sources
+    diff_dict["incident_sources"] = inc_sources
+    diff_dict["split_timestamp"] = split_dt.isoformat() if split_dt else None
+    if warnings:
+        diff_dict["warnings"] = warnings
+
+    return LogDiffReport.model_validate(diff_dict)
+
+
+async def _fetch_docker_container_entries(
+    name: str,
+    safe_tail: int,
+    since: Optional[str],
+    semaphore: asyncio.Semaphore,
+) -> Tuple[str, List[LogEntry]]:
+    """Tek bir Docker konteynerinin loglarını semafor korumasıyla paralel olarak çeker."""
+    clean_name = name.strip()
+    src_name = f"docker:{clean_name}"
+
+    if not clean_name or clean_name.startswith("-"):
+        return src_name, [
+            LogEntry(None, src_name, "ERROR", f"Geçersiz konteyner adı: {name}", "")
+        ]
+
+    cmd = ["docker", "logs", "--timestamps", "--tail", str(safe_tail)]
+    if since and since.strip():
+        cmd.extend(["--since", since.strip()])
+    cmd.append(clean_name)
+
+    async with semaphore:
+        try:
+            logs_proc = await _run_subprocess(cmd, combine_stderr=True)
+            return src_name, parse_log_lines(logs_proc.stdout.splitlines(), source=src_name)
+        except subprocess.TimeoutExpired:
+            return src_name, [
+                LogEntry(
+                    None,
+                    src_name,
+                    "ERROR",
+                    f"Log okuma zaman aşımına uğradı ({SUBPROCESS_TIMEOUT_SECONDS}s)",
+                    "",
+                )
+            ]
+        except subprocess.CalledProcessError as exc:
+            err_detail = exc.stderr.strip() if exc.stderr else str(exc)
+            return src_name, [
+                LogEntry(None, src_name, "ERROR", f"Log okuma hatası: {err_detail}", "")
+            ]
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=True)
@@ -364,7 +528,7 @@ async def analyze_docker_containers(
     since: Optional[str] = None,
     ctx: Optional[Context] = None,
 ) -> AnalysisReport:
-    """Çalışan Docker konteynerlerinin loglarını toplar ve servisler arası hataları ilişkilendirir.
+    """Çalışan Docker konteynerlerinin loglarını paralel toplar ve hataları ilişkilendirir.
 
     Args:
         container_names: İncelenecek konteynerler (boşsa çalışan tüm konteynerler taranır).
@@ -397,54 +561,71 @@ async def analyze_docker_containers(
             error="Çalışan veya belirtilen herhangi bir Docker konteyneri bulunamadı."
         )
 
+    await _report_progress(
+        ctx, 1, 2, f"{len(container_names)} Docker konteyneri paralel taranıyor"
+    )
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_IO)
+    results = await asyncio.gather(
+        *[
+            _fetch_docker_container_entries(name, safe_tail, since, semaphore)
+            for name in container_names
+        ]
+    )
+
     all_entries: List[LogEntry] = []
     sources: List[str] = []
-    total_cnt = len(container_names)
-
-    for idx, name in enumerate(container_names, start=1):
-        clean_name = name.strip()
-        src_name = f"docker:{clean_name}"
+    for src_name, entries in results:
         sources.append(src_name)
-        await _report_progress(ctx, idx, total_cnt + 1, f"Docker logu alınıyor: {clean_name}")
+        all_entries.extend(entries)
 
-        if not clean_name or clean_name.startswith("-"):
-            all_entries.append(
-                LogEntry(None, src_name, "ERROR", f"Geçersiz konteyner adı: {name}", "")
-            )
-            continue
-
-        cmd = ["docker", "logs", "--timestamps", "--tail", str(safe_tail)]
-        if since and since.strip():
-            cmd.extend(["--since", since.strip()])
-        cmd.append(clean_name)
-
-        try:
-            logs_proc = await _run_subprocess(cmd, combine_stderr=True)
-            all_entries.extend(
-                parse_log_lines(logs_proc.stdout.splitlines(), source=src_name)
-            )
-        except subprocess.TimeoutExpired:
-            all_entries.append(
-                LogEntry(
-                    None,
-                    src_name,
-                    "ERROR",
-                    f"Log okuma zaman aşımına uğradı ({SUBPROCESS_TIMEOUT_SECONDS}s)",
-                    "",
-                )
-            )
-        except subprocess.CalledProcessError as exc:
-            err_detail = exc.stderr.strip() if exc.stderr else str(exc)
-            all_entries.append(
-                LogEntry(None, src_name, "ERROR", f"Log okuma hatası: {err_detail}", "")
-            )
-
-    await _report_progress(ctx, total_cnt + 1, total_cnt + 1, "Korelasyon tamamlanıyor")
+    await _report_progress(ctx, 2, 2, "Korelasyon tamamlanıyor")
     return _finalize_analysis_report(
         entries=all_entries,
         sources=sources,
         window_seconds=safe_window,
     )
+
+
+async def _fetch_k8s_pod_entries(
+    clean_ns: str,
+    pod: str,
+    safe_tail: int,
+    since: Optional[str],
+    semaphore: asyncio.Semaphore,
+) -> Tuple[str, List[LogEntry]]:
+    """Tek bir Kubernetes podunun loglarını semafor korumasıyla paralel olarak çeker."""
+    clean_pod = pod.strip()
+    src_name = f"k8s:{clean_ns}/{clean_pod}"
+
+    if not clean_pod or clean_pod.startswith("-"):
+        return src_name, [LogEntry(None, src_name, "ERROR", f"Geçersiz pod adı: {pod}", "")]
+
+    log_cmd = [
+        "kubectl",
+        "logs",
+        "-n",
+        clean_ns,
+        clean_pod,
+        "--all-containers=true",
+        "--timestamps=true",
+        f"--tail={safe_tail}",
+    ]
+    if since and since.strip():
+        log_cmd.append(f"--since={since.strip()}")
+
+    async with semaphore:
+        try:
+            proc = await _run_subprocess(log_cmd, combine_stderr=True)
+            return src_name, parse_log_lines(proc.stdout.splitlines(), source=src_name)
+        except subprocess.TimeoutExpired:
+            return src_name, [
+                LogEntry(None, src_name, "ERROR", "Pod log okuma zaman aşımına uğradı", "")
+            ]
+        except subprocess.CalledProcessError as exc:
+            err_detail = exc.stderr.strip() if exc.stderr else str(exc)
+            return src_name, [
+                LogEntry(None, src_name, "ERROR", f"Pod log okuma hatası: {err_detail}", "")
+            ]
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=True)
@@ -458,7 +639,7 @@ async def analyze_kubernetes_pods(
     include_events: bool = True,
     ctx: Optional[Context] = None,
 ) -> AnalysisReport:
-    """Kubernetes pod loglarını ve küme olaylarını (OOMKilled, CrashLoopBackOff) ilişkilendirir.
+    """Kubernetes pod loglarını paralel toplar ve küme olaylarıyla (events) ilişkilendirir.
 
     Args:
         namespace: Taranacak Kubernetes namespace'i (varsayılan 'default').
@@ -501,49 +682,24 @@ async def analyze_kubernetes_pods(
     if not pod_names:
         return AnalysisReport(error=f"'{clean_ns}' namespace'inde eşleşen pod bulunamadı.")
 
+    await _report_progress(ctx, 1, 2, f"{len(pod_names)} pod logu paralel alınıyor")
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_IO)
+    pod_results = await asyncio.gather(
+        *[
+            _fetch_k8s_pod_entries(clean_ns, pod, safe_tail, since, semaphore)
+            for pod in pod_names
+        ]
+    )
+
     all_entries: List[LogEntry] = []
     sources: List[str] = []
-    total_steps = len(pod_names) + (1 if include_events else 0)
-
-    for idx, pod in enumerate(pod_names, start=1):
-        clean_pod = pod.strip()
-        src_name = f"k8s:{clean_ns}/{clean_pod}"
+    for src_name, entries in pod_results:
         sources.append(src_name)
-        await _report_progress(ctx, idx, total_steps, f"Pod logu alınıyor: {clean_pod}")
-
-        if not clean_pod or clean_pod.startswith("-"):
-            all_entries.append(LogEntry(None, src_name, "ERROR", f"Geçersiz pod adı: {pod}", ""))
-            continue
-
-        log_cmd = [
-            "kubectl",
-            "logs",
-            "-n",
-            clean_ns,
-            clean_pod,
-            "--all-containers=true",
-            "--timestamps=true",
-            f"--tail={safe_tail}",
-        ]
-        if since and since.strip():
-            log_cmd.append(f"--since={since.strip()}")
-
-        try:
-            proc = await _run_subprocess(log_cmd, combine_stderr=True)
-            all_entries.extend(parse_log_lines(proc.stdout.splitlines(), source=src_name))
-        except subprocess.TimeoutExpired:
-            all_entries.append(
-                LogEntry(None, src_name, "ERROR", "Pod log okuma zaman aşımına uğradı", "")
-            )
-        except subprocess.CalledProcessError as exc:
-            err_detail = exc.stderr.strip() if exc.stderr else str(exc)
-            all_entries.append(
-                LogEntry(None, src_name, "ERROR", f"Pod log okuma hatası: {err_detail}", "")
-            )
+        all_entries.extend(entries)
 
     warnings: List[str] = []
     if include_events:
-        await _report_progress(ctx, total_steps, total_steps, "Kubernetes events alınıyor")
+        await _report_progress(ctx, 2, 2, "Kubernetes events alınıyor")
         try:
             evt_proc = await _run_subprocess(
                 ["kubectl", "get", "events", "-n", clean_ns, "-o", "json"]

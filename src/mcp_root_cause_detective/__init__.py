@@ -11,6 +11,7 @@ from .correlator import (
     analyze_raw_stacktrace,
     build_mermaid_sequence_diagram,
     build_trace_correlations,
+    compare_log_entries,
     detect_error_spikes,
 )
 from .models import AnalysisReport
@@ -32,6 +33,7 @@ __all__ = [
     "analyze_raw_stacktrace",
     "build_mermaid_sequence_diagram",
     "build_trace_correlations",
+    "compare_log_entries",
     "detect_error_spikes",
     "mask_dynamic_values",
     "normalize_to_utc",

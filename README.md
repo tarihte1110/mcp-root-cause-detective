@@ -65,9 +65,10 @@ Geleneksel yaklaşımlarda yapay zeka asistanına binlerce satırlık ham log do
 
 | Araç Adı | Açıklama | Temel Parametreler |
 | :--- | :--- | :--- |
-| **`analyze_log_files`** | Yerel, glob (`*.log`) ve sıkıştırılmış (`.gz`) log dosyalarını bellek dostu sondan okumayla analiz eder. | `file_paths`, `window_seconds=5`, `tail_lines=1000` |
-| **`analyze_docker_containers`** | Çalışan Docker konteynerlerinin loglarını zaman aşımı korumasıyla toplar ve ilişkilendirir. | `container_names`, `tail_lines=300`, `window_seconds=5`, `since` |
-| **`analyze_kubernetes_pods`** | `kubectl logs` ve `kubectl get events` (`OOMKilling`, `BackOff`) sinyallerini birleştirir. | `namespace="default"`, `label_selector`, `pod_names`, `include_events=True` |
+| **`analyze_log_files`** | Yerel, glob (`*.log`) ve `.gz` log dosyalarını paralel ve bellek dostu okuyarak analiz eder. | `file_paths`, `window_seconds=5`, `tail_lines=1000` |
+| **`compare_log_windows`** | Sağlıklı (baseline) ve sorunlu (incident) dönemleri karşılaştırıp yeni hata, regresyon ve `p95` gecikme farklarını çıkarır. | `baseline_paths`, `incident_paths`, `split_timestamp`, `tail_lines=2000` |
+| **`analyze_docker_containers`** | Çalışan Docker konteynerlerinin loglarını paralel ve zaman aşımı korumasıyla toplar. | `container_names`, `tail_lines=300`, `window_seconds=5`, `since` |
+| **`analyze_kubernetes_pods`** | `kubectl logs` (paralel) ve `kubectl get events` (`OOMKilling`, `BackOff`) sinyallerini birleştirir. | `namespace="default"`, `label_selector`, `pod_names`, `include_events=True` |
 | **`diagnose_raw_stacktrace`** | Terminalden yapıştırılan stack trace çıktılarını katlayıp kök çerçeveyi (`root_frame`) ayıklar. | `raw_log_text`, `source_name="terminal_output"` |
 | **`inspect_error_cluster`** | Belirli bir hata kümesinin (`signature`) tam stack trace ve ham örneklerini getirir. | `signature`, `analysis_id`, `max_samples=5` |
 | **`trace_request_flow`** | Belirli bir `trace_id` / `request_id` akışını tüm servislerde kronolojik izler. | `correlation_id`, `analysis_id` |

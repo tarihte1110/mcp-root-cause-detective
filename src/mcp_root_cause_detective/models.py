@@ -229,3 +229,57 @@ class GitCorrelationReport(BaseModel):
     suspect_commits_count: int = 0
     commits: List[GitCommitModel] = Field(default_factory=list)
     error: Optional[str] = None
+
+
+class DiffTemplateEntryModel(BaseModel):
+    """Baseline ve incident dönemleri arasında karşılaştırılan tek bir hata şablonunu tutar."""
+
+    signature: str
+    template: str
+    level: str
+    sources: List[str] = Field(default_factory=list)
+    baseline_count: int
+    incident_count: int
+    delta_count: int
+    growth_ratio: Optional[float] = Field(
+        default=None,
+        description="Incident sayısının baseline sayısına oranı (yeni hatalarda None).",
+    )
+    sample_message: str
+    first_seen_in_incident: Optional[str] = None
+
+
+class LatencyDiffModel(BaseModel):
+    """Kaynak bazlı gecikme (p50/p95) karşılaştırma metriğini temsil eder."""
+
+    source: str
+    baseline_samples: int
+    incident_samples: int
+    baseline_p50_ms: Optional[float] = None
+    incident_p50_ms: Optional[float] = None
+    baseline_p95_ms: Optional[float] = None
+    incident_p95_ms: Optional[float] = None
+    p95_delta_ms: Optional[float] = None
+    p95_ratio: Optional[float] = None
+
+
+class LogDiffReport(BaseModel):
+    """`compare_log_windows` aracının döndürdüğü Baseline vs Incident fark raporu."""
+
+    baseline_sources: List[str] = Field(default_factory=list)
+    incident_sources: List[str] = Field(default_factory=list)
+    split_timestamp: Optional[str] = None
+    baseline_total_lines: int = 0
+    incident_total_lines: int = 0
+    baseline_error_count: int = 0
+    incident_error_count: int = 0
+    baseline_error_rate_pct: float = 0.0
+    incident_error_rate_pct: float = 0.0
+    error_rate_multiplier: Optional[float] = None
+    new_error_templates: List[DiffTemplateEntryModel] = Field(default_factory=list)
+    regression_spikes: List[DiffTemplateEntryModel] = Field(default_factory=list)
+    resolved_error_templates: List[DiffTemplateEntryModel] = Field(default_factory=list)
+    latency_regressions: List[LatencyDiffModel] = Field(default_factory=list)
+    incident_root_cause_hypotheses: List[RootCauseHypothesisModel] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
+    error: Optional[str] = None

@@ -2,7 +2,11 @@
 
 from pathlib import Path
 
-from mcp_root_cause_detective.correlator import analyze_entries, analyze_raw_stacktrace
+from mcp_root_cause_detective.correlator import (
+    analyze_entries,
+    analyze_raw_stacktrace,
+    compare_log_entries,
+)
 from mcp_root_cause_detective.parser import parse_log_lines
 
 
@@ -191,3 +195,41 @@ def test_mermaid_sequence_diagram_generated_for_cross_service_trace() -> None:
     diagram = result.get("mermaid_sequence_diagram", "")
     assert diagram.startswith("sequenceDiagram")
     assert "api_gateway--xpostgres_db" in diagram
+
+
+def test_compare_log_entries_detects_new_regressions_resolved_and_latency() -> None:
+    """Fark analizinin yeni, artan, çözülen şablonları ve p95 gecikmeyi bulduğunu doğrular."""
+    baseline = parse_log_lines(
+        [
+            "2026-12-02T03:00:01Z INFO GET /pay 200 latency=20ms",
+            "2026-12-02T03:00:02Z INFO GET /pay 200 latency=30ms",
+            "2026-12-02T03:00:03Z ERROR Cache miss for key alpha",
+            "2026-12-02T03:00:04Z ERROR Legacy deprecated warning timeout",
+        ],
+        source="api.log",
+    )
+    incident = parse_log_lines(
+        [
+            "2026-12-03T03:00:01Z INFO GET /pay 200 latency=1500ms",
+            "2026-12-03T03:00:02Z INFO GET /pay 200 latency=1800ms",
+            "2026-12-03T03:00:03Z ERROR Cache miss for key beta",
+            "2026-12-03T03:00:04Z ERROR Cache miss for key gamma",
+            "2026-12-03T03:00:05Z ERROR Cache miss for key delta",
+            "2026-12-03T03:00:06Z ERROR Deadlock detected on table orders",
+            "2026-12-03T03:00:07Z ERROR Deadlock detected on table orders",
+        ],
+        source="api.log",
+    )
+
+    diff = compare_log_entries(baseline, incident)
+
+    assert diff["baseline_error_count"] == 2
+    assert diff["incident_error_count"] == 5
+    assert diff["new_error_templates"][0]["incident_count"] == 2
+    assert "Deadlock detected" in diff["new_error_templates"][0]["template"]
+    assert diff["regression_spikes"][0]["baseline_count"] == 1
+    assert diff["regression_spikes"][0]["incident_count"] == 3
+    assert diff["regression_spikes"][0]["growth_ratio"] == 3.0
+    assert "Legacy deprecated" in diff["resolved_error_templates"][0]["template"]
+    assert len(diff["latency_regressions"]) == 1
+    assert diff["latency_regressions"][0]["p95_ratio"] > 10.0

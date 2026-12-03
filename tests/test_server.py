@@ -13,6 +13,7 @@ from mcp_root_cause_detective.server import (
     analyze_kubernetes_pods,
     analyze_log_files,
     build_cli_parser,
+    compare_log_windows,
     configure_security,
     correlate_with_git_changes,
     diagnose_raw_stacktrace,
@@ -241,6 +242,7 @@ def test_mcp_server_registers_tools_resources_prompts_and_cli() -> None:
     tool_names = {t.name for t in tools}
     expected_tools = {
         "analyze_log_files",
+        "compare_log_windows",
         "analyze_docker_containers",
         "analyze_kubernetes_pods",
         "diagnose_raw_stacktrace",
@@ -314,3 +316,77 @@ def test_allowed_roots_blocks_path_traversal_and_redacts_secrets(tmp_path: Path)
     git_res = asyncio.run(correlate_with_git_changes(repo_path=str(secret_dir)))
     assert git_res.error is not None
     assert "allowed_roots" in git_res.error
+
+
+def test_compare_log_windows_two_files_and_split_timestamp(tmp_path: Path) -> None:
+    """`compare_log_windows` aracının hem iki dosya hem de tek dosya zaman kesme modunu doğrular."""
+    yesterday = tmp_path / "app.yesterday.log"
+    today = tmp_path / "app.today.log"
+    yesterday.write_text(
+        "2026-12-02T03:00:00Z INFO GET /ok 200 latency=15ms\n"
+        "2026-12-02T03:00:01Z ERROR Old minor error\n",
+        encoding="utf-8",
+    )
+    today.write_text(
+        "2026-12-03T03:00:00Z INFO GET /ok 200 latency=900ms\n"
+        "2026-12-03T03:00:01Z ERROR New Redis OOM password=supersecret\n"
+        "2026-12-03T03:00:02Z ERROR New Redis OOM password=supersecret\n",
+        encoding="utf-8",
+    )
+
+    # 1. Ayrı dosyalar modu
+    diff_two = asyncio.run(
+        compare_log_windows(
+            baseline_paths=[str(yesterday)],
+            incident_paths=[str(today)],
+        )
+    )
+    assert diff_two.error is None
+    assert diff_two.baseline_error_count == 1
+    assert diff_two.incident_error_count == 2
+    assert len(diff_two.new_error_templates) == 1
+    assert "supersecret" not in diff_two.new_error_templates[0].sample_message
+    assert "<REDACTED_SECRET>" in diff_two.new_error_templates[0].sample_message
+
+    # 2. Tek dosya + split_timestamp modu
+    combined = tmp_path / "combined.log"
+    combined.write_text(
+        "2026-12-03T02:50:00Z INFO Health OK\n"
+        "2026-12-03T03:05:00Z ERROR Upstream 502 Bad Gateway\n",
+        encoding="utf-8",
+    )
+    diff_split = asyncio.run(
+        compare_log_windows(
+            baseline_paths=[str(combined)],
+            split_timestamp="2026-12-03T03:00:00Z",
+        )
+    )
+    assert diff_split.error is None
+    assert diff_split.baseline_error_count == 0
+    assert diff_split.incident_error_count == 1
+    assert len(diff_split.new_error_templates) == 1
+
+    # 3. Eksik parametre kontrolü
+    invalid = asyncio.run(compare_log_windows(baseline_paths=[str(combined)]))
+    assert invalid.error is not None
+
+
+def test_parallel_docker_multi_container_ingestion() -> None:
+    """Birden fazla Docker konteynerinin paralel olarak toplanıp ilişkilendirildiğini doğrular."""
+
+    def _fake_docker(cmd: list[str], **kwargs: object) -> MagicMock:
+        container = cmd[-1]
+        if container == "db":
+            return MagicMock(stdout="2026-12-03T03:00:11.900Z WARN Deadlock lock wait\n")
+        if container == "api":
+            return MagicMock(stdout="2026-12-03T03:00:12.000Z ERROR HTTP 500 Checkout aborted\n")
+        return MagicMock(stdout="2026-12-03T03:00:11.500Z INFO Worker ready\n")
+
+    with patch("mcp_root_cause_detective.server.subprocess.run", side_effect=_fake_docker):
+        res = asyncio.run(analyze_docker_containers(container_names=["worker", "db", "api"]))
+
+    assert res.error is None
+    assert set(res.sources_scanned) == {"docker:worker", "docker:db", "docker:api"}
+    assert res.total_errors_found == 1
+    assert res.root_cause_hypotheses
+    assert res.root_cause_hypotheses[0].suspected_trigger_source == "docker:db"
