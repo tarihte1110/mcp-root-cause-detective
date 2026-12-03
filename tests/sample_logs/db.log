@@ -1,0 +1,3 @@
+2026-12-03 03:00:10.120 INFO Connection pool active: 48/50
+2026-12-03 03:00:11.450 WARN Long-running lock detected on table 'orders' (PID 9482)
+2026-12-03 03:00:12.005 ERROR Deadlock found when trying to get lock; try restarting transaction

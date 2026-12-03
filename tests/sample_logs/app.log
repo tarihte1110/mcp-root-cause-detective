@@ -1,0 +1,3 @@
+2026-12-03 03:00:11.500 INFO POST /api/v1/checkout started for user_id=4091
+2026-12-03 03:00:12.012 ERROR PaymentService failed: HTTP 500 Internal Server Error - Upstream transaction aborted
+2026-12-03 03:00:12.015 CRITICAL Checkout worker crashed unexpectedly
