@@ -10,6 +10,7 @@ Bu modül ayrıştırılmış `LogEntry` listesini işleyerek:
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter, defaultdict
@@ -516,6 +517,59 @@ def analyze_entries(
     if mermaid:
         result["mermaid_sequence_diagram"] = mermaid
 
+    return result
+
+
+def apply_token_budget(result: Dict[str, Any], max_tokens: int) -> Dict[str, Any]:
+    """Raporu yaklaşık `max_tokens` (4 karakter ≈ 1 token) altına indirir.
+
+    Atılanlar `omitted` alanına yazılır.
+
+    En az değerli veriden başlar: Mermaid, zaman çizelgesi bağlamı, trace'ler, düşük sayılı
+    hata kümeleri, korelasyonlar, hipotezler. İlk hipotez ve ilk küme hiçbir zaman atılmaz.
+    `max_tokens <= 0` sınırı kapatır. Tam veri oturum deposunda kalır (drill-down araçları).
+    """
+    if max_tokens <= 0:
+        return result
+
+    def size() -> int:
+        return len(json.dumps(result, default=str, ensure_ascii=False)) // 4
+
+    omitted: Dict[str, int] = {}
+
+    def note(key: str, n: int) -> None:
+        if n:
+            omitted[key] = omitted.get(key, 0) + n
+
+    if size() > max_tokens and result.pop("mermaid_sequence_diagram", None):
+        note("mermaid_sequence_diagram", 1)
+
+    # Her korelasyonun bağlam satırlarını 3'e indir
+    for corr in result.get("timeline_correlations", []):
+        ctx = corr.get("timeline_context", [])
+        if size() > max_tokens and len(ctx) > 3:
+            note("timeline_context_lines", len(ctx) - 3)
+            corr["timeline_context"] = ctx[:3]
+
+    # (alan, korunacak minimum) — sondan başa doğru en az önemliden at
+    for key, keep in (
+        ("trace_correlations", 0),
+        ("error_spikes", 0),
+        ("unique_error_clusters", 1),
+        ("timeline_correlations", 1),
+        ("root_cause_hypotheses", 1),
+    ):
+        items = result.get(key)
+        while items and len(items) > keep and size() > max_tokens:
+            items.pop()
+            note(key, 1)
+
+    if omitted:
+        result["omitted"] = omitted
+        result.setdefault("warnings", []).append(
+            f"Çıktı {max_tokens} token bütçesine sığdırılmak için kısaltıldı: {omitted}. "
+            "Ayrıntı için inspect_error_cluster / get_timeline_slice kullanın."
+        )
     return result
 
 

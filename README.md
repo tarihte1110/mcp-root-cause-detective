@@ -6,6 +6,15 @@
 
 **Çok kaynaklı uygulama, veritabanı, Nginx, Kubernetes, Docker ve Git değişiklik geçmişini UTC ekseninde normalleştiren; Drain şablon madenciliği, dağıtık `trace_id` izleme ve nedensellik puanlamasıyla yapay zeka ajanlarına doğrudan "kök neden analizi" sunan Model Context Protocol (MCP) sunucusu.**
 
+> **English summary:** an MCP server that turns thousands of raw log lines (files, Docker, Kubernetes,
+> stack traces) into a compact, secret-redacted root-cause report so a coding agent spends ~3-5k
+> tokens instead of 60k-300k+. It normalizes formats to UTC, clusters errors with Drain, links
+> cross-service `trace_id`s, ranks causal candidates, and lets the agent drill down on demand.
+> Quick start: `uvx mcp-root-cause-detective --allowed-roots ./logs` (after the PyPI release; until then
+> `uvx --from git+https://github.com/tarihte1110/mcp-root-cause-detective mcp-root-cause-detective`).
+> Claude Code: `claude mcp add root-cause-detective -- uvx mcp-root-cause-detective --allowed-roots ./logs`.
+> Measured results are in [Ölçülen Sonuçlar](#-ölçülen-sonuçlar-benchmark) below.
+
 ---
 
 ## 🎯 Neden `mcp-root-cause-detective`?
@@ -82,7 +91,41 @@ Geleneksel yaklaşımlarda yapay zeka asistanına binlerce satırlık ham log do
 
 ---
 
+## 📊 Ölçülen Sonuçlar (Benchmark)
+
+Sentetik ama tekrarlanabilir senaryolar (`benchmarks/`): gürültü logları + bilinen bir kök neden.
+
+```bash
+python benchmarks/token_savings.py   # ham log vs. ajana dönen özet (token ≈ karakter/4)
+python benchmarks/accuracy.py        # gerçek kök neden hipotez listesinde kaçıncı sırada?
+```
+
+| Log satırı | Ham token | Özet token | Tasarruf |
+| ---: | ---: | ---: | ---: |
+| ~330 | ~7.000 | ~3.000-4.900 | %29-57 |
+| ~3.000 | ~66.000 | ~3.200-5.400 | %92-95 |
+| ~15.000 | ~327.000 | ~3.300-5.500 | %98-99 |
+
+- Özet boyutu log boyutundan bağımsız (yaklaşık sabit). `max_output_tokens` (varsayılan 6000) ile sert üst sınır konur; atılan öğeler `omitted` alanında raporlanır, tam veri `analysis_id` ile drill-down araçlarında kalır.
+- Kök neden doğruluğu (6 senaryo): **top-1 4/6, top-3 6/6**. Bilinen zayıflık: aynı anda oluşan downstream belirtiler (`connection refused`, `503`) gerçek nedenin önüne geçebilir. Bu yüzden ajan ilk 3 hipotezi birlikte değerlendirmelidir.
+- Ayrıştırma hızı: ~25.000 satır/sn (90k satır ≈ 3,7 sn). Varsayılan `tail_lines=1000` ile gecikme ihmal edilebilir.
+
+---
+
 ## 🚀 Kurulum ve Çalıştırma
+
+### 0. Hızlı başlangıç (klonlamadan)
+
+```bash
+# PyPI yayını sonrası
+uvx mcp-root-cause-detective --allowed-roots ./logs
+
+# Şimdiden, doğrudan GitHub'dan
+uvx --from git+https://github.com/tarihte1110/mcp-root-cause-detective mcp-root-cause-detective
+
+# Claude Code
+claude mcp add root-cause-detective -- uvx mcp-root-cause-detective --allowed-roots ./logs
+```
 
 ### 1. Repoyu Klonlayın ve `uv` (veya `pip`) ile Kurun
 
@@ -146,6 +189,8 @@ docker run -p 8000:8000 -v /var/log:/logs:ro -e MCP_RCA_ALLOWED_ROOTS=/logs mcp-
 ## 🔐 Güvenlik Seçenekleri
 
 - **`--allowed-roots <dizin1> <dizin2>` (veya `MCP_RCA_ALLOWED_ROOTS`):** Dosya okuma ve `git log` erişimini yalnızca izin verilen dizinlerle sınırlar (path traversal koruması).
+- **`--session-db <dosya.db>` (veya `MCP_RCA_SESSION_DB`):** Analiz oturumlarını SQLite'a kaydeder; sunucu yeniden başlasa da `analysis_id` geçerli kalır. Varsayılan kapalıdır (yalnızca bellek): maskelenmiş olsa bile log içeriği izinsiz diske yazılmaz. Oturumlar JSON olarak saklanır (pickle yok).
+- **Maskeleme kapsamı:** Bearer/Basic/Cookie başlıkları, JWT, AWS/GitHub/GCP/Stripe/Slack/OpenAI anahtarları, PEM özel anahtarları, DB/DSN şifreleri, `password=`/`api_key=` çiftleri (tırnaklı ve boşluklu değerler dahil), Luhn doğrulamalı kart numaraları, mod-97 doğrulamalı IBAN ve e-postalar. Git commit mesajları da maskelenir. Kapsam dışı: serbest metin içindeki rastgele parolalar ve ad/adres gibi PII.
 - **Otomatik Secret & PII Maskeleme:** Varsayılan olarak aktiftir. Yalnızca yerel güvendiğiniz testlerde kapatmak isterseniz `--no-redact` bayrağını kullanabilirsiniz.
 
 ---
@@ -156,8 +201,11 @@ docker run -p 8000:8000 -v /var/log:/logs:ro -e MCP_RCA_ALLOWED_ROOTS=/logs mcp-
 # Tüm birim ve entegrasyon testlerini çalıştır
 uv run pytest -v
 
+# Kapsam raporu
+uv run pytest --cov=mcp_root_cause_detective --cov-report=term-missing
+
 # Statik kod kontrolü
-uv run ruff check src tests
+uv run ruff check src tests benchmarks
 
 # Tarayıcı üzerinden interaktif MCP testi
 npx @modelcontextprotocol/inspector mcp-root-cause-detective

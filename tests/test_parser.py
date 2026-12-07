@@ -166,3 +166,24 @@ def test_nginx_access_log_format_detection() -> None:
     assert entry.http_status == 502
     assert entry.level == "ERROR"
     assert entry.latency_ms == 1250.0
+
+
+def test_parse_extra_formats():
+    from mcp_root_cause_detective.parser import parse_log_line
+
+    dd = parse_log_line(
+        '{"timestamp":"2026-12-03T03:00:12Z","status":"error","message":"boom"}', "s"
+    )
+    assert dd.level == "ERROR"
+
+    es = parse_log_line(
+        '{"_source":{"@timestamp":"2026-12-03T03:00:12Z","log":{"level":"error"},"message":"x"}}',
+        "s",
+    )
+    assert es.timestamp is not None and es.level == "ERROR" and es.message == "x"
+
+    loki = parse_log_line('1764730812345678901 level=error msg="boom"', "s")
+    assert loki.timestamp is not None and loki.timestamp.year == 2025 and loki.level == "ERROR"
+
+    glog = parse_log_line("E1203 03:00:12.345678 1234 main.go:42] failed to connect", "s")
+    assert glog.timestamp is not None and glog.level == "ERROR"

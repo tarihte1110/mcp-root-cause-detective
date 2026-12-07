@@ -1,0 +1,23 @@
+name: Publish to PyPI
+
+# Etkinleştirmek için PyPI'da "Trusted Publisher" tanımlayın (repo: tarihte1110/mcp-root-cause-detective,
+# workflow: publish.yml, environment: pypi). Ardından bir GitHub Release yayınlayın.
+on:
+  release:
+    types: [published]
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Test
+        run: uv sync --extra dev && uv run pytest -q
+      - name: Build
+        run: uv build
+      - name: Publish
+        run: uv publish

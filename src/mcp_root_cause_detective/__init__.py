@@ -20,7 +20,7 @@ from .redactor import redact_entries, redact_text
 from .session_store import AnalysisSessionStore
 from .template_miner import DrainTemplateMiner, mask_dynamic_values
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "AnalysisReport",

@@ -233,3 +233,26 @@ def test_compare_log_entries_detects_new_regressions_resolved_and_latency() -> N
     assert "Legacy deprecated" in diff["resolved_error_templates"][0]["template"]
     assert len(diff["latency_regressions"]) == 1
     assert diff["latency_regressions"][0]["p95_ratio"] > 10.0
+
+
+def test_apply_token_budget_trims_and_reports_omitted():
+    from mcp_root_cause_detective.correlator import apply_token_budget
+
+    result = {
+        "unique_error_clusters": [
+            {"signature": str(i), "sample_message": "x" * 400} for i in range(20)
+        ],
+        "root_cause_hypotheses": [{"confidence": 1.0, "m": "y" * 400} for _ in range(5)],
+    }
+    out = apply_token_budget(result, 500)
+    assert len(out["unique_error_clusters"]) >= 1
+    assert len(out["root_cause_hypotheses"]) >= 1
+    assert out["omitted"]["unique_error_clusters"] > 0
+    assert "token bütçesine" in out["warnings"][0]
+
+
+def test_apply_token_budget_zero_is_noop():
+    from mcp_root_cause_detective.correlator import apply_token_budget
+
+    result = {"unique_error_clusters": [{"a": "x" * 5000}]}
+    assert "omitted" not in apply_token_budget(result, 0)

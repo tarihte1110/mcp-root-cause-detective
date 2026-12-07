@@ -22,12 +22,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import glob
-import gzip
 import json
 import os
 import subprocess
-from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -46,11 +45,13 @@ except ImportError:  # pragma: no cover - mcp 1.x geriye dönük uyumluluk
 from .correlator import (
     analyze_entries,
     analyze_raw_stacktrace,
+    apply_token_budget,
     compare_log_entries,
     query_cluster_details,
     query_timeline_slice,
     query_trace_flow,
 )
+from .log_reader import read_tail_lines
 from .models import (
     AnalysisReport,
     ClusterDetailsReport,
@@ -67,9 +68,6 @@ from .parser import LogEntry, normalize_to_utc, parse_log_lines
 from .redactor import redact_entries, redact_text
 from .session_store import AnalysisSessionStore
 
-# Büyük dosyalarda tüm dosyayı RAM'e yüklememek için sondan blok okuma eşiği (5 MB)
-FAST_TAIL_SIZE_THRESHOLD_BYTES = 5 * 1024 * 1024
-TAIL_CHUNK_SIZE_BYTES = 64 * 1024
 SUBPROCESS_TIMEOUT_SECONDS = 15
 # Paralel dosya ve alt süreç okuma sırasında sistem kaynaklarını korumak için eşzamanlılık sınırı
 MAX_CONCURRENT_IO = 8
@@ -179,60 +177,6 @@ async def _run_subprocess(
     return await asyncio.to_thread(_exec)
 
 
-def _fast_tail_plain_file(path: Path, max_lines: int) -> List[str]:
-    """Çok büyük düz metin dosyalarının yalnızca son `max_lines` satırını sondan okuyarak alır."""
-    with path.open("rb") as f:
-        f.seek(0, os.SEEK_END)
-        file_size = f.tell()
-        if file_size == 0:
-            return []
-
-        buffer = b""
-        position = file_size
-        lines_found = 0
-
-        while position > 0 and lines_found <= max_lines:
-            read_size = min(TAIL_CHUNK_SIZE_BYTES, position)
-            position -= read_size
-            f.seek(position)
-            chunk = f.read(read_size)
-            buffer = chunk + buffer
-            lines_found = buffer.count(b"\n")
-
-        decoded = buffer.decode("utf-8", errors="replace")
-        return decoded.splitlines()[-max_lines:]
-
-
-def read_tail_lines(path: Path, max_lines: int) -> Tuple[List[str], int]:
-    """Bir log dosyasının son `max_lines` satırını ve başlangıç satır numarasını döndürür."""
-    if max_lines <= 0:
-        return [], 1
-
-    # Sıkıştırılmış (.gz) dosyalar geriye seek desteklemediği için akış halinde deque ile okunur
-    if path.suffix.lower() == ".gz":
-        window: deque[str] = deque(maxlen=max_lines)
-        total_lines = 0
-        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                total_lines += 1
-                window.append(line.rstrip("\r\n"))
-        start_line = max(1, total_lines - len(window) + 1)
-        return list(window), start_line
-
-    file_size = path.stat().st_size
-    if file_size > FAST_TAIL_SIZE_THRESHOLD_BYTES:
-        return _fast_tail_plain_file(path, max_lines), 1
-
-    window = deque(maxlen=max_lines)
-    total_lines = 0
-    with path.open("r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            total_lines += 1
-            window.append(line.rstrip("\r\n"))
-    start_line = max(1, total_lines - len(window) + 1)
-    return list(window), start_line
-
-
 def resolve_log_paths(
     file_paths: List[str],
 ) -> Tuple[List[Path], List[str], List[str]]:
@@ -287,6 +231,7 @@ def _finalize_analysis_report(
     window_seconds: int,
     warnings: Optional[List[str]] = None,
     raw_dict_override: Optional[Dict[str, Any]] = None,
+    max_output_tokens: int = 0,
 ) -> AnalysisReport:
     """Gizli verileri maskeleyip analizi oturum deposuna kaydeder ve `AnalysisReport` döndürür."""
     if _REDACT_SECRETS:
@@ -303,6 +248,9 @@ def _finalize_analysis_report(
 
     analysis_id = session_store.save(entries=entries, sources=sources, report_dict=result_dict)
     result_dict["analysis_id"] = analysis_id
+    # Oturum deposu tam raporu tutar; yalnızca ajana dönen kopya bütçeye indirilir
+    if max_output_tokens > 0:
+        result_dict = apply_token_budget(copy.deepcopy(result_dict), max_output_tokens)
     return AnalysisReport.model_validate(result_dict)
 
 
@@ -370,6 +318,7 @@ async def analyze_log_files(
     file_paths: List[str],
     window_seconds: int = 5,
     tail_lines: int = 1000,
+    max_output_tokens: int = 6000,
     ctx: Optional[Context] = None,
 ) -> AnalysisReport:
     """Birden fazla log dosyasını (.log, .txt, .jsonl, .gz) paralel okur ve korelasyon yapar.
@@ -392,6 +341,7 @@ async def analyze_log_files(
         sources=sources,
         window_seconds=safe_window,
         warnings=warnings,
+        max_output_tokens=max_output_tokens,
     )
 
 
@@ -526,6 +476,7 @@ async def analyze_docker_containers(
     tail_lines: int = 300,
     window_seconds: int = 5,
     since: Optional[str] = None,
+    max_output_tokens: int = 6000,
     ctx: Optional[Context] = None,
 ) -> AnalysisReport:
     """Çalışan Docker konteynerlerinin loglarını paralel toplar ve hataları ilişkilendirir.
@@ -583,6 +534,7 @@ async def analyze_docker_containers(
         entries=all_entries,
         sources=sources,
         window_seconds=safe_window,
+        max_output_tokens=max_output_tokens,
     )
 
 
@@ -637,6 +589,7 @@ async def analyze_kubernetes_pods(
     window_seconds: int = 5,
     since: Optional[str] = None,
     include_events: bool = True,
+    max_output_tokens: int = 6000,
     ctx: Optional[Context] = None,
 ) -> AnalysisReport:
     """Kubernetes pod loglarını paralel toplar ve küme olaylarıyla (events) ilişkilendirir.
@@ -752,6 +705,7 @@ async def analyze_kubernetes_pods(
         sources=sources,
         window_seconds=safe_window,
         warnings=warnings,
+        max_output_tokens=max_output_tokens,
     )
 
 
@@ -1009,7 +963,7 @@ async def correlate_with_git_changes(
                 commit_hash=commit_hash[:10],
                 author=author,
                 timestamp=raw_ts,
-                subject=subject,
+                subject=redact_text(subject) if _REDACT_SECRETS else subject,
                 minutes_before_incident=minutes_before,
                 is_recent_suspect=is_suspect,
             )
@@ -1156,6 +1110,12 @@ def build_cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Otomatik Secret ve PII maskelemeyi devre dışı bırakır (yalnızca yerel test için).",
     )
+    cli.add_argument(
+        "--session-db",
+        default="",
+        help="Analiz oturumlarını bu SQLite dosyasına kaydeder (restart sonrası analysis_id "
+        "yaşar). Ortam değişkeni: MCP_RCA_SESSION_DB. Varsayılan: yalnızca bellek.",
+    )
     return cli
 
 
@@ -1164,6 +1124,10 @@ def main(argv: Optional[List[str]] = None) -> None:
     args = build_cli_parser().parse_args(argv)
     roots = args.allowed_roots if args.allowed_roots is not None else _load_env_allowed_roots()
     configure_security(allowed_roots=roots, redact_secrets=not args.no_redact)
+
+    session_db = args.session_db or os.environ.get("MCP_RCA_SESSION_DB", "")
+    if session_db:
+        session_store.enable_persistence(session_db)
 
     if args.transport == "stdio":
         mcp.run(transport="stdio")

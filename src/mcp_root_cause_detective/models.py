@@ -7,7 +7,7 @@ sınıfları olarak tanımlar. Böylece MCP istemcileri ve LLM'ler her zaman
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -144,6 +144,10 @@ class AnalysisReport(BaseModel):
         description="Çoklu servis olay akışını görselleştiren Mermaid sequenceDiagram metni.",
     )
     warnings: List[str] = Field(default_factory=list)
+    omitted: Dict[str, int] = Field(
+        default_factory=dict,
+        description="Token bütçesi nedeniyle çıktıdan atılan öğe sayıları (alan -> adet).",
+    )
     error: Optional[str] = None
 
 

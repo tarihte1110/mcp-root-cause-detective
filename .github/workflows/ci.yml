@@ -28,7 +28,10 @@ jobs:
         run: uv sync --extra dev
 
       - name: Ruff statik kod kontrolü
-        run: uv run ruff check src tests
+        run: uv run ruff check src tests benchmarks
 
       - name: Pytest test paketi
-        run: uv run pytest -v
+        run: uv run pytest -v --cov=mcp_root_cause_detective --cov-report=term-missing
+
+      - name: Kök neden doğruluk kapısı (top-3)
+        run: uv run python benchmarks/accuracy.py

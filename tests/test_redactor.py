@@ -54,3 +54,34 @@ def test_redact_entries_sanitizes_message_raw_and_stacktrace() -> None:
     assert "bob@corp.com" not in entries[0].stacktrace
     assert "<REDACTED_SECRET>" in entries[0].stacktrace
     assert "<REDACTED_EMAIL>" in entries[0].stacktrace
+
+
+def test_redact_known_leak_cases() -> None:
+    """Önceden sızan biçimlerin (cookie, PEM, DSN, IBAN, Luhn kart vb.) artık maskelendiği."""
+    cases = [
+        ('password="my secret pass"', "secret pass"),
+        ("header authorization Bearer abcdefghijklmnop", "abcdefghijklmnop"),
+        ("X-Api-Key: 9f8e7d6c5b4a39281716", "9f8e7d6c5b4a39281716"),
+        ("Cookie: session=abcdef1234567890; other=1", "abcdef1234567890"),
+        ("Set-Cookie: sid=abcdef1234567890; HttpOnly", "abcdef1234567890"),
+        ("https://hooks.slack.com/services/T000/B000/XXXXXXXXXXXXXXXXXXXX", "XXXXXXXXXXXXXXXX"),
+        ("AIzaSyA1234567890abcdefghijklmnopqrstuv", "AIzaSyA1234567890"),
+        (
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+            "MIIEowIB",
+        ),
+        ("sk_live_abcdefghijklmnop1234", "abcdefghijklmnop1234"),
+        ("AccountKey=abcDEF123456789+/==;", "abcDEF123456789"),
+        ("card 4111111111111111 declined", "4111111111111111"),
+        ("iban TR330006100519786457841326", "TR330006100519786457841326"),
+        ('{"password" : "p@ss w0rd!"}', "w0rd"),
+        ("user:pa55word@tcp(db:3306)/app", "pa55word"),
+    ]
+    for text, secret in cases:
+        assert secret not in redact_text(text), text
+
+
+def test_redact_keeps_non_secrets() -> None:
+    """Luhn/mod-97 geçmeyen sayılar ve zaman damgaları bozulmaz."""
+    text = "order=1234567890123 ts=2026-12-03T03:00:12Z trace_id=abc123 took 120ms"
+    assert redact_text(text) == text

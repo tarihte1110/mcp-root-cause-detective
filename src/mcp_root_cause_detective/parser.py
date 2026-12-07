@@ -81,6 +81,15 @@ CLF_TIMESTAMP_REGEX = re.compile(
 # Syslog (RFC 3164) kısa tarih formatı: Dec  3 03:00:11
 SYSLOG_TIMESTAMP_REGEX = re.compile(r"^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\b")
 
+# Go glog / klog (Kubernetes): E1203 03:00:12.345678 1234 main.go:42] mesaj
+GLOG_REGEX = re.compile(
+    r"^(?P<lvl>[IWEF])(?P<mo>\d{2})(?P<d>\d{2})\s+(?P<t>\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+\d+\s+\S+:\d+\]"
+)
+GLOG_LEVELS = {"I": "INFO", "W": "WARN", "E": "ERROR", "F": "FATAL"}
+
+# Satır başındaki epoch zaman damgası (Loki / Promtail dışa aktarımı): 1764730812345678901 ...
+LEADING_EPOCH_REGEX = re.compile(r"^(\d{10,19})(?:\s|$)")
+
 # Bilinen log seviyesi anahtar kelimeleri
 LEVEL_REGEX = re.compile(
     r"\b(TRACE|DEBUG|INFO|WARN|WARNING|ERR|ERROR|SEVERE|CRITICAL|FATAL|PANIC|EMERG|ALERT|EXCEPTION)\b",
@@ -263,6 +272,13 @@ def _parse_timestamp_value(ts_raw: Any) -> Optional[datetime]:
     if re.match(r"^\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}", normalized_text):
         normalized_text = normalized_text.replace(":", " ", 1)
 
+    # Hızlı yol: ISO-8601 için `fromisoformat` dateutil'den ~10 kat hızlıdır
+    try:
+        iso = normalized_text[:-1] + "+00:00" if normalized_text.endswith("Z") else normalized_text
+        return normalize_to_utc(datetime.fromisoformat(iso))
+    except ValueError:
+        pass
+
     try:
         dt = date_parser.parse(normalized_text)
         return normalize_to_utc(dt)
@@ -272,6 +288,19 @@ def _parse_timestamp_value(ts_raw: Any) -> Optional[datetime]:
 
 def _extract_timestamp_from_text(line: str) -> Optional[datetime]:
     """Düz metin bir log satırından bilinen formatlardaki ilk zaman damgasını çıkarır."""
+    glog = GLOG_REGEX.match(line)
+    if glog:
+        year = datetime.now(timezone.utc).year
+        dt = _parse_timestamp_value(f"{year}-{glog['mo']}-{glog['d']} {glog['t']}")
+        if dt is not None:
+            return dt
+
+    epoch = LEADING_EPOCH_REGEX.match(line)
+    if epoch:
+        dt = _parse_timestamp_value(epoch.group(1))
+        if dt is not None:
+            return dt
+
     iso_match = ISO_TIMESTAMP_REGEX.search(line)
     if iso_match:
         dt = _parse_timestamp_value(iso_match.group(1))
@@ -356,7 +385,7 @@ def _first_present(mapping: Dict[str, Any], keys: Tuple[str, ...]) -> Any:
     for key in keys:
         if key in mapping and mapping[key] not in (None, ""):
             return mapping[key]
-    for nested_key in ("attributes", "context", "extra", "http", "metadata", "labels"):
+    for nested_key in ("attributes", "context", "extra", "http", "metadata", "labels", "log"):
         nested = mapping.get(nested_key)
         if isinstance(nested, dict):
             for key in keys:
@@ -377,6 +406,10 @@ def _try_parse_json(clean_line: str, source: str, line_number: Optional[int]) ->
 
     if not isinstance(data, dict):
         return None
+
+    # Elasticsearch / OpenSearch arama sonucu zarfı: asıl log `_source` içindedir
+    if isinstance(data.get("_source"), dict):
+        data = data["_source"]
 
     ts_raw = _first_present(data, ("timestamp", "@timestamp", "time", "ts", "Timestamp"))
     ts = _parse_timestamp_value(ts_raw)
@@ -410,9 +443,13 @@ def _try_parse_json(clean_line: str, source: str, line_number: Optional[int]) ->
     if isinstance(raw_latency, (int, float)) and not isinstance(raw_latency, bool):
         latency_ms = round(float(raw_latency), 2)
 
-    raw_level = (
-        _first_present(data, ("level", "severity", "SeverityText", "lvl")) or "INFO"
-    )
+    raw_level = _first_present(data, ("level", "severity", "SeverityText", "lvl"))
+    if raw_level is None:
+        # Datadog: seviye `status` alanında ("error"); sayısal HTTP kodu değil
+        raw_status_level = data.get("status")
+        if isinstance(raw_status_level, str) and not raw_status_level.isdigit():
+            raw_level = raw_status_level
+    raw_level = raw_level or "INFO"
     level = normalize_level(raw_level, msg, http_status=http_status)
 
     stack = str(
@@ -530,8 +567,12 @@ def parse_log_line(line: str, source: str, line_number: Optional[int] = None) ->
 
     # 5. Genel düz metin (Plaintext / Syslog) ayrıştırma
     meta = extract_text_metadata(clean_line)
+    glog = GLOG_REGEX.match(clean_line)
     lvl_match = LEVEL_REGEX.search(clean_line)
-    raw_level = lvl_match.group(1) if lvl_match else "INFO"
+    if glog:
+        raw_level = GLOG_LEVELS[glog["lvl"]]
+    else:
+        raw_level = lvl_match.group(1) if lvl_match else "INFO"
     level = normalize_level(raw_level, clean_line, http_status=meta.get("http_status"))
     fmt = "syslog" if SYSLOG_TIMESTAMP_REGEX.search(clean_line) else "plaintext"
 

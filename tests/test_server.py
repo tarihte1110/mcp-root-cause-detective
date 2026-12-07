@@ -7,8 +7,8 @@ import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from mcp_root_cause_detective.log_reader import FAST_TAIL_SIZE_THRESHOLD_BYTES
 from mcp_root_cause_detective.server import (
-    FAST_TAIL_SIZE_THRESHOLD_BYTES,
     analyze_docker_containers,
     analyze_kubernetes_pods,
     analyze_log_files,
